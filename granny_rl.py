@@ -38,6 +38,7 @@ Run on Windows only. Tested conceptually for Python 3.10+.
 ================================================================================
 """
 
+import os
 import time
 import numpy as np
 import cv2
@@ -357,27 +358,40 @@ def calibrate_capture_region(seconds=10):
 # 6. TRAINING ENTRY POINT (Stable-Baselines3 PPO with CNN policy)
 # ==============================================================================
 
+# Path to the saved model. If this file exists, training RESUMES from it.
+# If it doesn't exist yet, a fresh PPO model is created instead.
+MODEL_PATH = "granny_ppo_final.zip"
+
+# How many NEW timesteps to train for in this run (not a cumulative total -
+# see note on reset_num_timesteps below).
+TIMESTEPS_THIS_RUN = 200_000
+
+
 def make_env():
     """Factory function required by SB3's vectorized env wrappers."""
     return GrannyEnv()
+
+
+def build_vec_env():
+    """Builds the same vec-env stack every time, so a loaded model always
+    sees an observation/action space identical to the one it was trained on."""
+    env = DummyVecEnv([make_env])
+    # Stack the last 4 frames so the agent can infer motion/velocity from a
+    # sequence of static images (same trick used for Atari DQN/PPO agents).
+    env = VecFrameStack(env, n_stack=4)
+    # SB3's CnnPolicy expects channel-first tensors (C, H, W); our env
+    # produces channel-last (H, W, C), so this wrapper transposes for us.
+    env = VecTransposeImage(env)
+    return env
 
 
 if __name__ == "__main__":
 
     # Uncomment this line once, run the script, and use the printed coordinates
     # to fill in CAPTURE_REGION above. Then comment it back out.
-    #calibrate_capture_region(); exit()
+    # calibrate_capture_region(); exit()
 
-    # -- Build the vectorized environment ---------------------------------
-    env = DummyVecEnv([make_env])
-
-    # Stack the last 4 frames so the agent can infer motion/velocity from a
-    # sequence of static images (same trick used for Atari DQN/PPO agents).
-    env = VecFrameStack(env, n_stack=4)
-
-    # SB3's CnnPolicy expects channel-first tensors (C, H, W); our env
-    # produces channel-last (H, W, C), so this wrapper transposes for us.
-    env = VecTransposeImage(env)
+    env = build_vec_env()
 
     # OPTIONAL sanity check (uncomment to validate the raw env API before
     # wrapping - note this WILL send real keypresses/mouse movement, so make
@@ -389,24 +403,39 @@ if __name__ == "__main__":
     print("Starting in 5 seconds - switch focus to the Granny window now...")
     time.sleep(5)
 
-    # -- Initialize PPO with a CNN feature extractor -----------------------
-    model = PPO(
-        "CnnPolicy",
-        env,
-        verbose=1,
-        learning_rate=2.5e-4,
-        n_steps=512,          # rollout length before each update; lower if capture is slow
-        batch_size=64,
-        n_epochs=4,
-        gamma=0.99,
-        gae_lambda=0.95,
-        clip_range=0.2,
-        ent_coef=0.01,        # encourage exploration - useful early on in a maze-like game
-        tensorboard_log="./granny_tensorboard/",
-        device="auto",        # uses GPU automatically if available
-    )
+    # -- Load an existing model to continue training, or start fresh -------
+    if os.path.exists(MODEL_PATH):
+        print(f"Found existing model at '{MODEL_PATH}' - resuming training from it.")
+        model = PPO.load(
+            MODEL_PATH,
+            env=env,
+            device="auto",
+            # NOTE: if you change hyperparameters like learning_rate, clip_range,
+            # etc. between runs, pass them here via custom_objects, e.g.:
+            # custom_objects={"learning_rate": 1e-4, "clip_range": 0.15},
+            tensorboard_log="./granny_tensorboard/",
+        )
+    else:
+        print(f"No existing model found at '{MODEL_PATH}' - starting a fresh PPO model.")
+        model = PPO(
+            "CnnPolicy",
+            env,
+            verbose=1,
+            learning_rate=2.5e-4,
+            n_steps=512,          # rollout length before each update; lower if capture is slow
+            batch_size=64,
+            n_epochs=4,
+            gamma=0.99,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            ent_coef=0.01,        # encourage exploration - useful early on in a maze-like game
+            tensorboard_log="./granny_tensorboard/",
+            device="auto",        # uses GPU automatically if available
+        )
 
-    # Periodically checkpoint the model in case the game crashes mid-training
+    # Periodically checkpoint the model in case the game crashes mid-training.
+    # reset_num_timesteps=False (below) keeps model.num_timesteps accumulating
+    # across runs, so these checkpoint filenames won't collide with earlier ones.
     checkpoint_callback = CheckpointCallback(
         save_freq=5000,
         save_path="./checkpoints/",
@@ -414,10 +443,20 @@ if __name__ == "__main__":
     )
 
     try:
-        model.learn(total_timesteps=200_000, callback=checkpoint_callback)
+        model.learn(
+            total_timesteps=TIMESTEPS_THIS_RUN,
+            callback=checkpoint_callback,
+            # Critical for resuming: False keeps the internal timestep counter
+            # (used for tensorboard logs and any LR/clip-range schedules)
+            # continuing from where the loaded model left off, instead of
+            # restarting it at 0. It does NOT affect the replay/rollout data
+            # itself - PPO is on-policy, so training always starts from fresh
+            # rollouts collected by the current policy either way.
+            reset_num_timesteps=False,
+        )
     except KeyboardInterrupt:
         print("Training interrupted by user - saving current model...")
     finally:
-        model.save("granny_ppo_final")
+        model.save(MODEL_PATH.replace(".zip", ""))  # SB3 appends .zip automatically
         env.close()
-        print("Model saved to granny_ppo_final.zip")
+        print(f"Model saved to {MODEL_PATH} (total timesteps so far: {model.num_timesteps})")
