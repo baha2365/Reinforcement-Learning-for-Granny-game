@@ -33,13 +33,17 @@ Run on Windows only. Tested conceptually for Python 3.10+.
 3. Plug those coordinates into CAPTURE_REGION below.
 4. Run this script. You'll have 5 seconds to alt-tab into the game window
    before training starts sending keystrokes.
-5. Implement `_detect_game_over()` and `_compute_reward_and_done()` with real
-   computer-vision logic once you're ready (see TODOs).
+5. Exploration reward shaping (stuck detection, movement reward, novelty
+   bonus for new-looking areas) is implemented in `_compute_step_reward()`.
+   Tune the REWARD SHAPING constants near the top using render()'s debug
+   overlay. `_detect_game_over()` is still a stub - implement it once you're
+   ready to also penalize/end episodes on the jumpscare/caught screen.
 ================================================================================
 """
 
 import os
 import time
+import random
 import numpy as np
 import cv2
 
@@ -81,6 +85,26 @@ GRAYSCALE = True         # Grayscale reduces input size/compute; set False for R
 FRAME_DELAY = 0.06       # Seconds to wait after an action before capturing the next frame
 MAX_EPISODE_STEPS = 3000 # Truncation safety net (in case game-over detection fails)
 CAPTURE_BACKEND = "dxcam" if DXCAM_AVAILABLE else "mss"  # "mss" is safer/simpler, "dxcam" is faster
+
+# --------------------------------------------------------------------------
+# REWARD SHAPING - "explore the house without getting stuck"
+# --------------------------------------------------------------------------
+# These thresholds are STARTING POINTS, not tuned values. Motion score is a
+# mean-pixel-difference number with no fixed "correct" scale for your
+# specific capture resolution/lighting - use render() (it now overlays these
+# numbers) to watch live values while you walk into a wall on purpose and
+# while you walk through open space, then adjust the thresholds to match
+# what you actually observe.
+MOVEMENT_ACTIONS = {0, 1, 2, 3}    # W, S, A, D - actions where "no visual change" implies a wall/prop collision
+STUCK_MOTION_THRESHOLD = 2.0       # mean abs pixel diff (0-255 scale) below this = "didn't visibly move"
+STUCK_PATIENCE = 15                # consecutive stuck steps tolerated before an automatic recovery maneuver fires
+STUCK_STEP_PENALTY = -1.0          # penalty applied EVERY step the agent is currently considered stuck
+TIME_PENALTY = -0.01               # small constant per-step cost, discourages idling/dawdling
+MOVEMENT_REWARD_SCALE = 50.0       # motion_score is divided by this and clipped to [0, 1] for the movement bonus
+NOVELTY_COEFF = 1.0                # scales the count-based "new looking area" exploration bonus
+NOVELTY_HASH_SIZE = 8              # perceptual hash is NOVELTY_HASH_SIZE x NOVELTY_HASH_SIZE bits
+RECOVERY_BACK_UP_TIME = 0.4        # seconds to hold 'S' during the scripted un-stick maneuver
+RECOVERY_TURN_PIXELS = 300         # mouse-look turn (pixels) during the un-stick maneuver
 
 
 # ==============================================================================
@@ -209,6 +233,77 @@ class InputController:
         for key in self._movement_keys:
             pydirectinput.keyUp(key)
 
+    def recovery_maneuver(self, back_up_time=RECOVERY_BACK_UP_TIME, turn_pixels=RECOVERY_TURN_PIXELS):
+        """
+        Scripted 'un-stick' sequence: back away from whatever we walked into,
+        then turn to face a (randomly chosen) different direction.
+
+        This is deliberately NOT part of the policy's action space - it's a
+        hard-coded safety behavior the environment triggers on the agent's
+        behalf. Unlike Atari, Granny's world persists across our reset() calls
+        (we have no way to teleport the agent away from a wall), so without
+        this the agent could get physically wedged against an obstacle for
+        the rest of training with no way to learn its way out.
+        """
+        pydirectinput.keyDown("s")
+        time.sleep(back_up_time)
+        pydirectinput.keyUp("s")
+
+        turn_direction = random.choice([-1, 1])
+        pydirectinput.moveRel(turn_direction * turn_pixels, 0)
+
+
+# ==============================================================================
+# 3B. EXPLORATION REWARD HELPER - count-based novelty bonus
+# ==============================================================================
+
+class NoveltyTracker:
+    """
+    Count-based exploration bonus using perceptual (average) hashing of frames.
+
+    Each observation is reduced to a coarse black/white "fingerprint" that
+    captures the rough visual shape of whatever the agent is currently
+    looking at, ignoring minor lighting/noise differences. We keep a count of
+    how many times each fingerprint has been seen; the reward bonus is
+    `coeff / sqrt(count)` - a classic count-based exploration bonus (see Tang
+    et al., 2017, "#Exploration: A Study of Count-Based Exploration for Deep
+    RL", which uses this exact hashing trick for image observations).
+
+    Walking into a visually new part of the house gives a large one-off
+    reward. Lingering in - or repeatedly returning to - the same spot drives
+    that bonus toward zero fast, which is what pushes the agent to keep
+    moving room to room instead of pacing back and forth in one place.
+    """
+
+    def __init__(self, hash_size=NOVELTY_HASH_SIZE, coeff=NOVELTY_COEFF, max_entries=200_000):
+        self.hash_size = hash_size
+        self.coeff = coeff
+        self.max_entries = max_entries
+        self.counts = {}
+
+    def _hash_frame(self, frame):
+        gray = frame if frame.shape[-1] == 1 else cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        small = cv2.resize(gray, (self.hash_size, self.hash_size), interpolation=cv2.INTER_AREA)
+        bits = (small > small.mean()).astype(np.uint8).flatten()
+        return bits.tobytes()
+
+    def bonus(self, frame):
+        h = self._hash_frame(frame)
+        if h not in self.counts and len(self.counts) >= self.max_entries:
+            # Cheap protection against unbounded memory growth on very long
+            # runs - once full, treat any further brand-new hash as "seen once"
+            # rather than growing the dict further.
+            return self.coeff  # coeff / sqrt(1)
+
+        count = self.counts.get(h, 0) + 1
+        self.counts[h] = count
+        return self.coeff / np.sqrt(count)
+
+    # NOTE: counts intentionally persist ACROSS episodes, not just within one.
+    # "Novel" should mean novel to the agent's whole training history - if we
+    # reset counts every episode, the starting room would look "brand new"
+    # and get re-rewarded every single time the agent resets.
+
 
 # ==============================================================================
 # 4. CUSTOM GYMNASIUM ENVIRONMENT
@@ -241,10 +336,19 @@ class GrannyEnv(gym.Env):
 
         self.capturer = ScreenCapture(capture_region, img_size, grayscale, capture_backend)
         self.controller = InputController()
+        self.novelty_tracker = NoveltyTracker()  # persists across episodes - see class docstring
 
         self.frame_delay = frame_delay
         self.max_episode_steps = max_episode_steps
         self.current_step = 0
+
+        # Exploration/stuck-detection state, refreshed each episode in reset()
+        self.prev_obs = None
+        self.stuck_counter = 0
+
+        # Debug values from the most recent step, purely for render() overlay
+        self._last_motion_score = 0.0
+        self._last_reward_breakdown = {}
 
     # -- core Gym API -----------------------------------------------------
 
@@ -258,13 +362,29 @@ class GrannyEnv(gym.Env):
         # 3. Observe the resulting state
         obs = self.capturer.grab()
 
-        # 4. Reward + termination (PLACEHOLDER - replace with real CV logic)
-        reward, terminated = self._compute_reward_and_done(obs)
+        # 4. Reward + termination (see _compute_step_reward for the full
+        #    exploration / stuck-detection / novelty logic)
+        reward, terminated = self._compute_step_reward(obs, action)
 
+        # 5. If we've been stuck too many consecutive steps, run a scripted
+        #    recovery maneuver and re-observe, so the observation we return
+        #    (and use as next step's "previous frame") reflects reality.
+        recovery_triggered = False
+        if not terminated and self.stuck_counter >= STUCK_PATIENCE:
+            recovery_triggered = True
+            self.controller.recovery_maneuver()
+            self.stuck_counter = 0
+            obs = self.capturer.grab()
+
+        self.prev_obs = obs
         self.current_step += 1
         truncated = self.current_step >= self.max_episode_steps
 
-        info = {}
+        info = {
+            "stuck_counter": self.stuck_counter,
+            "motion_score": self._last_motion_score,
+            "recovery_triggered": recovery_triggered,
+        }
         return obs, reward, terminated, truncated, info
 
     def reset(self, seed=None, options=None):
@@ -273,22 +393,46 @@ class GrannyEnv(gym.Env):
         # Release any keys that might still be held from the previous episode
         self.controller.release_all()
         self.current_step = 0
+        self.stuck_counter = 0
 
         # TODO: Trigger an actual in-game restart here, e.g.:
         #   - press a "new game" hotkey you've bound
         #   - wait out a death/respawn animation
         #   - click a "Play Again" button location with pydirectinput.click(x, y)
         # For now we just pause briefly to let the game settle.
+        # NOTE: since this doesn't actually reset Granny's world, and reward
+        # is now tied to real exploration, expect episodes to just pick up
+        # wherever the agent physically is when max_episode_steps truncates -
+        # that's fine for PPO (treat it like a continuing task with periodic
+        # truncation), but it's worth implementing a real restart eventually.
         time.sleep(1.0)
 
         obs = self.capturer.grab()
+        self.prev_obs = obs
         info = {}
         return obs, info
 
     def render(self):
-        # Pops up a debug window showing exactly what the agent "sees".
+        # Pops up a debug window showing exactly what the agent "sees", plus
+        # the live reward-shaping numbers - useful for tuning the thresholds
+        # in the REWARD SHAPING config block at the top of this file.
         frame = self.capturer.grab()
-        cv2.imshow("GrannyEnv - Agent Observation", frame)
+        display = cv2.resize(frame, (336, 336), interpolation=cv2.INTER_NEAREST)
+        if display.shape[-1] == 1:
+            display = cv2.cvtColor(display, cv2.COLOR_GRAY2BGR)
+
+        lines = [
+            f"motion_score: {self._last_motion_score:.2f}",
+            f"stuck_counter: {self.stuck_counter}/{STUCK_PATIENCE}",
+        ]
+        for key, val in self._last_reward_breakdown.items():
+            lines.append(f"{key}: {val:.3f}")
+
+        for i, line in enumerate(lines):
+            cv2.putText(display, line, (6, 18 + i * 18), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5, (0, 255, 0), 1, cv2.LINE_AA)
+
+        cv2.imshow("GrannyEnv - Agent Observation", display)
         cv2.waitKey(1)
 
     def close(self):
@@ -296,25 +440,67 @@ class GrannyEnv(gym.Env):
         self.capturer.close()
         cv2.destroyAllWindows()
 
-    # -- reward / termination placeholders --------------------------------
+    # -- reward / termination -----------------------------------------------
 
-    def _compute_reward_and_done(self, obs):
+    def _frame_motion_score(self, prev_frame, curr_frame):
+        """Mean absolute pixel difference between two frames (0-255 scale).
+        A crude but effective proxy for 'did the world visibly change' - i.e.
+        did we actually move, or did we just walk into a wall/prop and stay
+        put while still holding a movement key."""
+        prev_gray = prev_frame if prev_frame.shape[-1] == 1 else cv2.cvtColor(prev_frame, cv2.COLOR_RGB2GRAY)
+        curr_gray = curr_frame if curr_frame.shape[-1] == 1 else cv2.cvtColor(curr_frame, cv2.COLOR_RGB2GRAY)
+        diff = np.abs(curr_gray.astype(np.int16) - prev_gray.astype(np.int16))
+        return float(np.mean(diff))
+
+    def _compute_step_reward(self, obs, action):
         """
-        PLACEHOLDER reward shaping. Replace this with real logic once your
-        CV pipeline is ready. Ideas for later:
-          - +1 per step survived (current behavior)
-          - + bonus for visual "progress" (e.g. optical flow / novel frame
-            detection to discourage standing still in a corner)
-          - - penalty for colliding with a wall (e.g. compare successive
-            frames for near-zero visual change while moving forward)
-          - large negative reward + terminated=True on jumpscare/game-over
-            detection (see _detect_game_over)
+        Reward shaping for milestone 1: "walk around the house freely,
+        move room to room, don't get stuck."
+
+        Components, in order:
+          1. Game-over check (still a stub - see _detect_game_over) - large
+             penalty and ends the episode outright when it fires.
+          2. Small constant time penalty - discourages idling.
+          3. Either a STUCK penalty (movement key held but the screen barely
+             changed -> walked into something) or a MOVEMENT reward
+             (proportional to how much the world visibly changed).
+          4. A count-based NOVELTY bonus for visiting visually new-looking
+             areas (see NoveltyTracker) - this is what specifically rewards
+             "go room by room" rather than just "move a lot in one spot".
         """
-        reward = 1.0
         terminated = self._detect_game_over(obs)
         if terminated:
-            reward = -10.0  # penalize dying
-        return reward, terminated
+            self._last_motion_score = 0.0
+            self._last_reward_breakdown = {"game_over_penalty": -10.0}
+            return -10.0, True
+
+        motion_score = self._frame_motion_score(self.prev_obs, obs)
+        self._last_motion_score = motion_score
+
+        breakdown = {"time_penalty": TIME_PENALTY}
+        reward = TIME_PENALTY
+
+        is_movement_action = action in MOVEMENT_ACTIONS
+        if is_movement_action and motion_score < STUCK_MOTION_THRESHOLD:
+            # Held a movement key but the world barely changed -> collision.
+            self.stuck_counter += 1
+            breakdown["stuck_penalty"] = STUCK_STEP_PENALTY
+            reward += STUCK_STEP_PENALTY
+        else:
+            self.stuck_counter = 0
+            # Reward scales with how much the world visibly changed, capped
+            # so rapid mouse-look spinning or circling can't farm huge reward
+            # just by maximizing pixel churn.
+            movement_reward = float(np.clip(motion_score / MOVEMENT_REWARD_SCALE, 0.0, 1.0))
+            breakdown["movement_reward"] = movement_reward
+            reward += movement_reward
+
+        novelty_bonus = self.novelty_tracker.bonus(obs)
+        breakdown["novelty_bonus"] = novelty_bonus
+        reward += novelty_bonus
+
+        self._last_reward_breakdown = breakdown
+        return reward, False
 
     def _detect_game_over(self, obs):
         """
