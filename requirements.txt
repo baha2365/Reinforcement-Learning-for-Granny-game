@@ -1,0 +1,19 @@
+# Core RL / ML
+gymnasium
+stable-baselines3[extra]
+torch                # install the CUDA build from pytorch.org if you have an NVIDIA GPU
+
+# Computer vision / image processing
+opencv-python
+numpy
+
+# Screen capture
+mss
+dxcam                # optional, Windows only - much faster than mss for continuous capture
+
+# Input simulation (works with DirectX games, unlike plain pyautogui)
+pydirectinput
+pyautogui             # used only by the calibrate_capture_region() helper
+
+# Optional: auto-detect the game window position/size
+pygetwindow
